@@ -9798,8 +9798,385 @@ void main() {
       },
     );
 
+    test('standalone deactivatePairing times out, purges locally, and absorbs '
+        'late settlement without a duplicate disconnect', () async {
+      final int now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final List<PairingInfo> livePairings = <PairingInfo>[
+        PairingInfo(
+          topic: 'standalone-hung-p',
+          expiry: now + 3600,
+          relay: Relay(ReownConstants.RELAYER_DEFAULT_PROTOCOL),
+          active: true,
+        ),
+      ];
+      final Completer<void> hungDisconnect = Completer<void>();
+
+      when(
+        pairingStore.getAll,
+      ).thenAnswer((_) => List<PairingInfo>.from(livePairings));
+      when(
+        () => pairing.disconnect(topic: 'standalone-hung-p'),
+      ).thenAnswer((_) => hungDisconnect.future);
+      when(() => pairingStore.delete(any())).thenAnswer((Invocation i) async {
+        final String topic = i.positionalArguments[0] as String;
+        livePairings.removeWhere((PairingInfo p) => p.topic == topic);
+      });
+      when(
+        () => pairing.activate(topic: any(named: 'topic')),
+      ).thenAnswer((_) async {});
+
+      final Web3WalletService service = Web3WalletService(
+        walletKit: walletKit,
+        chainResolver: (String _) => nomService,
+        inFlightPairWaitTimeout: const Duration(milliseconds: 60),
+      );
+      addTearDown(() async {
+        if (!hungDisconnect.isCompleted) hungDisconnect.complete();
+        await service.onDispose();
+      });
+      service.create();
+      await service.init();
+
+      final Future<void> deactivation = service.deactivatePairing(
+        topic: 'standalone-hung-p',
+      );
+      final Future<void> expectation = expectLater(deactivation, completes);
+      await expectation.timeout(const Duration(seconds: 1));
+
+      verify(() => pairing.disconnect(topic: 'standalone-hung-p')).called(1);
+      verify(() => pairingStore.delete('standalone-hung-p')).called(1);
+      verify(() => pairingStore.persist()).called(1);
+      verify(() => crypto.deleteSymKey('standalone-hung-p')).called(1);
+      verify(() => expirer.delete('standalone-hung-p')).called(1);
+      verifyNever(() => relayClient.unsubscribe(topic: any(named: 'topic')));
+      expect(livePairings, isEmpty);
+      expect(service.pairings.value, isEmpty);
+      expect(
+        service.pendingRelayUnsubscriptionTopics,
+        contains('standalone-hung-p'),
+      );
+      verifyNever(
+        () => coreStorage.set(Web3WalletService.pendingResetStorageKey, any()),
+      );
+
+      livePairings.add(
+        PairingInfo(
+          topic: 'unrelated-p',
+          expiry: now + 3600,
+          relay: Relay(ReownConstants.RELAYER_DEFAULT_PROTOCOL),
+          active: true,
+        ),
+      );
+      hungDisconnect.completeError(StateError('late relay failure'));
+      await Future<void>.delayed(Duration.zero);
+      await service.activatePairing(topic: 'unrelated-p');
+
+      verifyNever(() => pairing.disconnect(topic: 'standalone-hung-p'));
+      expect(
+        livePairings.map((PairingInfo p) => p.topic),
+        contains('unrelated-p'),
+      );
+      expect(service.pairings.value.single.topic, 'unrelated-p');
+      verifyNever(
+        () => coreStorage.set(Web3WalletService.pendingResetStorageKey, any()),
+      );
+    }, timeout: const Timeout(Duration(seconds: 5)));
+
+    test('standalone deactivatePairing retains local cleanup for retry when '
+        'the timeout fallback cannot delete the symmetric key', () async {
+      final int now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final List<PairingInfo> livePairings = <PairingInfo>[
+        PairingInfo(
+          topic: 'standalone-retry-p',
+          expiry: now + 3600,
+          relay: Relay(ReownConstants.RELAYER_DEFAULT_PROTOCOL),
+          active: true,
+        ),
+      ];
+      final Completer<void> hungDisconnect = Completer<void>();
+      bool failKeyDeletion = true;
+
+      when(
+        pairingStore.getAll,
+      ).thenAnswer((_) => List<PairingInfo>.from(livePairings));
+      when(
+        () => pairing.disconnect(topic: 'standalone-retry-p'),
+      ).thenAnswer((_) => hungDisconnect.future);
+      when(() => pairingStore.delete(any())).thenAnswer((Invocation i) async {
+        final String topic = i.positionalArguments[0] as String;
+        livePairings.removeWhere((PairingInfo p) => p.topic == topic);
+      });
+      when(() => crypto.deleteSymKey('standalone-retry-p')).thenAnswer((
+        _,
+      ) async {
+        if (failKeyDeletion) {
+          throw StateError('key store unavailable');
+        }
+      });
+
+      final Web3WalletService service = Web3WalletService(
+        walletKit: walletKit,
+        chainResolver: (String _) => nomService,
+        inFlightPairWaitTimeout: const Duration(milliseconds: 60),
+      );
+      addTearDown(() async {
+        if (!hungDisconnect.isCompleted) hungDisconnect.complete();
+        await service.onDispose();
+      });
+      service.create();
+      await service.init();
+
+      final Future<void> deactivation = service.deactivatePairing(
+        topic: 'standalone-retry-p',
+      );
+      final Future<void> expectation = expectLater(
+        deactivation,
+        throwsA(isA<TimeoutException>()),
+      );
+      await expectation.timeout(const Duration(seconds: 1));
+
+      verify(() => pairing.disconnect(topic: 'standalone-retry-p')).called(1);
+      verify(() => pairingStore.delete('standalone-retry-p')).called(1);
+      verify(() => crypto.deleteSymKey('standalone-retry-p')).called(1);
+      expect(livePairings, isEmpty);
+      expect(
+        service.pendingRelayUnsubscriptionTopics,
+        contains('standalone-retry-p'),
+      );
+
+      failKeyDeletion = false;
+      await service.disconnectAllPairings();
+
+      verify(() => crypto.deleteSymKey('standalone-retry-p')).called(1);
+      verifyNever(() => pairing.disconnect(topic: 'standalone-retry-p'));
+    }, timeout: const Timeout(Duration(seconds: 5)));
+
     test(
-      'gates disconnectSessions, disconnectAllPairings, and '
+      'standalone deactivatePairing timeout preserves transient-store '
+      'ownership and retries tombstones without tombstoning a surviving '
+      'session',
+      () async {
+        const String prefix = ReownConstants.CORE_STORAGE_PREFIX;
+        final _FailFlagSharedPrefsStore fallbackStorage =
+            _FailFlagSharedPrefsStore();
+        await fallbackStorage.init();
+
+        final Map<String, Map<String, dynamic>> coreData =
+            <String, Map<String, dynamic>>{};
+        when(() => coreStorage.has(any())).thenAnswer(
+          (Invocation i) => coreData.containsKey(i.positionalArguments[0]),
+        );
+        when(
+          () => coreStorage.get(any()),
+        ).thenAnswer((Invocation i) => coreData[i.positionalArguments[0]]);
+        when(() => coreStorage.set(any(), any())).thenAnswer((
+          Invocation i,
+        ) async {
+          coreData[i.positionalArguments[0] as String] =
+              Map<String, dynamic>.from(
+                i.positionalArguments[1] as Map<String, dynamic>,
+              );
+        });
+        when(() => coreStorage.delete(any())).thenAnswer((Invocation i) async {
+          coreData.remove(i.positionalArguments[0] as String);
+        });
+
+        final _MacOsServiceFakeSecureStorage darwinFake =
+            _MacOsServiceFakeSecureStorage(
+              dpkEntitled: false,
+              failLegacyLogin: true,
+            );
+        darwinFake.legacyLoginEntries[MacOsKeychainFallbackSecureStorage
+            .macOsServiceName] = <String, String>{
+          MacOsKeychainFallbackSecureStorage.legacyKeyIndexKey: jsonEncode(
+            <String>['${prefix}0.3//keychain'],
+          ),
+          '${prefix}0.3//keychain': jsonEncode(<String, dynamic>{
+            'p-timeout-ok': 'sym-p-timeout-ok',
+            's-timeout-gone': 'sym-s-timeout-gone',
+            's-timeout-gone-pub': 'priv-s-timeout-gone',
+            'p-timeout-retry': 'sym-p-timeout-retry',
+            's-timeout-survive': 'sym-s-timeout-survive',
+            's-timeout-survive-pub': 'priv-s-timeout-survive',
+            'keep-topic': 'keep-sym',
+          }),
+        };
+
+        final StickyFallbackSecureStore stickyStore = StickyFallbackSecureStore(
+          fallbackStorage: fallbackStorage,
+          secureStorage: MacOsKeychainFallbackSecureStorage(
+            delegate: darwinFake,
+            isMacOsOverride: true,
+          ),
+          secureStorageIoTimeout: const Duration(milliseconds: 50),
+        );
+        final GenericStore<String> liveKeyChain = GenericStore<String>(
+          storage: stickyStore,
+          context: StoreVersions.CONTEXT_KEYCHAIN,
+          version: StoreVersions.VERSION_KEYCHAIN,
+          fromJson: (dynamic value) => value as String,
+        );
+        stickyStore.attachedKeyChain = liveKeyChain;
+
+        final int now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        final List<PairingInfo> livePairings = <PairingInfo>[
+          PairingInfo(
+            topic: 'p-timeout-ok',
+            expiry: now + 3600,
+            relay: Relay(ReownConstants.RELAYER_DEFAULT_PROTOCOL),
+            active: true,
+          ),
+          PairingInfo(
+            topic: 'p-timeout-retry',
+            expiry: now + 3600,
+            relay: Relay(ReownConstants.RELAYER_DEFAULT_PROTOCOL),
+            active: true,
+          ),
+        ];
+        final Completer<void> hungOk = Completer<void>();
+        final Completer<void> hungRetry = Completer<void>();
+        when(() => pairingStore.getAll()).thenAnswer((_) => livePairings);
+        when(() => pairingStore.has(any())).thenAnswer(
+          (Invocation i) => livePairings.any(
+            (PairingInfo p) => p.topic == i.positionalArguments[0],
+          ),
+        );
+        when(() => pairingStore.delete(any())).thenAnswer((Invocation i) async {
+          livePairings.removeWhere(
+            (PairingInfo p) => p.topic == i.positionalArguments[0],
+          );
+        });
+        when(() => pairing.disconnect(topic: 'p-timeout-ok')).thenAnswer((_) {
+          // The SDK has already cascaded this session but stalls before the
+          // deactivation future settles.
+          activeSessions.remove('s-timeout-gone');
+          return hungOk.future;
+        });
+        when(() => pairing.disconnect(topic: 'p-timeout-retry')).thenAnswer(
+          (_) => hungRetry.future,
+        );
+        when(() => sessionStore.delete(any())).thenAnswer((Invocation i) async {
+          activeSessions.remove(i.positionalArguments[0] as String);
+        });
+        when(
+          () => walletKit.disconnectSession(
+            topic: any(named: 'topic'),
+            reason: any(named: 'reason'),
+          ),
+        ).thenAnswer((Invocation i) async {
+          activeSessions.remove(i.namedArguments[#topic] as String);
+        });
+        when(() => pairing.activate(topic: any(named: 'topic'))).thenAnswer(
+          (_) async {},
+        );
+
+        activeSessions['s-timeout-gone'] = _buildSession(
+          topic: 's-timeout-gone',
+          pairingTopic: 'p-timeout-ok',
+          selfPublicKey: 's-timeout-gone-pub',
+        );
+        activeSessions['s-timeout-survive'] = _buildSession(
+          topic: 's-timeout-survive',
+          pairingTopic: 'p-timeout-retry',
+          selfPublicKey: 's-timeout-survive-pub',
+        );
+
+        when(() => core.secureStorage).thenReturn(stickyStore);
+        when(() => crypto.keyChain).thenReturn(liveKeyChain);
+        when(() => walletKit.init()).thenAnswer((_) async {
+          await stickyStore.init();
+          await liveKeyChain.init();
+        });
+
+        final Web3WalletService service = Web3WalletService(
+          walletKit: walletKit,
+          chainResolver: (String _) => nomService,
+          inFlightPairWaitTimeout: const Duration(milliseconds: 60),
+        );
+        addTearDown(() async {
+          if (!hungOk.isCompleted) hungOk.complete();
+          if (!hungRetry.isCompleted) hungRetry.complete();
+          await service.onDispose();
+        });
+        service.create();
+        await service.init();
+        await service.startupSecureStorageRecoveryInFlight;
+
+        // Successful local cleanup must reconcile the staged marker before the
+        // reset predicate is evaluated, and must tombstone the deleted cascade.
+        final Future<void> successfulFallback = expectLater(
+          service.deactivatePairing(topic: 'p-timeout-ok'),
+          completes,
+        );
+        await successfulFallback.timeout(const Duration(seconds: 1));
+        expect(
+          coreData.containsKey(Web3WalletService.pendingResetStorageKey),
+          isFalse,
+        );
+        await service.activatePairing(topic: 'activation-after-timeout');
+        hungOk.completeError(StateError('late OK-path failure'));
+        await Future<void>.delayed(Duration.zero);
+
+        // If only tombstone writes fail, full local deletion is already done.
+        // Keep retry ownership without blocking Retry as a full pairing purge.
+        fallbackStorage.failFlagWrites = true;
+        final Future<void> failedFallback = expectLater(
+          service.deactivatePairing(topic: 'p-timeout-retry'),
+          throwsA(isA<TimeoutException>()),
+        );
+        await failedFallback.timeout(const Duration(seconds: 1));
+        hungRetry.completeError(StateError('late retry-path failure'));
+        await Future<void>.delayed(Duration.zero);
+
+        final Map<String, dynamic> retryMarker =
+            coreData[Web3WalletService.pendingResetStorageKey]!;
+        expect(
+          (retryMarker['pendingSessions'] as List<dynamic>).map(
+            (dynamic e) => (e as Map<dynamic, dynamic>)['topic'],
+          ),
+          contains('s-timeout-survive'),
+        );
+        fallbackStorage.failFlagWrites = false;
+        darwinFake.failLegacyLogin = false;
+        expect(await service.retrySecureStorage(), isFalse);
+        expect(stickyStore.isUsingFallback, isTrue);
+
+        Map<String, dynamic> osBucket() =>
+            jsonDecode(
+                  darwinFake
+                      .legacyLoginEntries[MacOsKeychainFallbackSecureStorage
+                      .macOsServiceName]!['${prefix}0.3//keychain']!,
+                )
+                as Map<String, dynamic>;
+        expect(
+          osBucket()['s-timeout-survive'],
+          equals('sym-s-timeout-survive'),
+        );
+        expect(
+          osBucket()['s-timeout-survive-pub'],
+          equals('priv-s-timeout-survive'),
+        );
+
+        await service.disconnectSession(topic: 's-timeout-survive');
+        expect(await service.retrySecureStorage(), isTrue);
+        expect(stickyStore.isUsingFallback, isFalse);
+        expect(
+          coreData.containsKey(Web3WalletService.pendingResetStorageKey),
+          isFalse,
+        );
+        expect(osBucket().containsKey('p-timeout-ok'), isFalse);
+        expect(osBucket().containsKey('s-timeout-gone'), isFalse);
+        expect(osBucket().containsKey('s-timeout-gone-pub'), isFalse);
+        expect(osBucket().containsKey('p-timeout-retry'), isFalse);
+        expect(osBucket().containsKey('s-timeout-survive'), isFalse);
+        expect(osBucket().containsKey('s-timeout-survive-pub'), isFalse);
+        expect(osBucket()['keep-topic'], equals('keep-sym'));
+      },
+      timeout: const Timeout(Duration(seconds: 5)),
+    );
+
+    test(
+      'gates activatePairing, disconnectSessions, disconnectAllPairings, and '
       'deactivatePairing against pending and in-flight full resets',
       () async {
         final int now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
@@ -9845,12 +10222,19 @@ void main() {
           pairingStore.getAll,
         ).thenAnswer((_) => List<PairingInfo>.from(livePairings));
 
+        when(
+          () => pairing.activate(topic: any(named: 'topic')),
+        ).thenAnswer((_) async {});
         final Web3WalletService service = buildService();
         addTearDown(service.onDispose);
         service.create();
 
-        // With a pending reset marker present before init, all three methods
-        // must throw StateError without touching SDK disconnect or stores.
+        // With a pending reset marker present before init, all four methods
+        // must throw StateError without touching SDK operations or stores.
+        await expectLater(
+          service.activatePairing(topic: 'gated-p'),
+          throwsStateError,
+        );
         await expectLater(service.disconnectSessions(), throwsStateError);
         await expectLater(service.disconnectAllPairings(), throwsStateError);
         await expectLater(
@@ -9863,6 +10247,7 @@ void main() {
             reason: any(named: 'reason'),
           ),
         );
+        verifyNever(() => pairing.activate(topic: any(named: 'topic')));
         verifyNever(() => pairing.disconnect(topic: any(named: 'topic')));
         verifyNever(() => sessionStore.delete(any()));
         verifyNever(() => pairingStore.delete(any()));
@@ -9897,6 +10282,10 @@ void main() {
         final Future<void> activeReset = service.disconnectEverything();
         await resetPaused.future;
 
+        await expectLater(
+          service.activatePairing(topic: 'gated-p'),
+          throwsStateError,
+        );
         await expectLater(service.disconnectSessions(), throwsStateError);
         await expectLater(service.disconnectAllPairings(), throwsStateError);
         await expectLater(
@@ -9914,6 +10303,7 @@ void main() {
           ),
         ).called(1);
         verify(() => pairing.disconnect(topic: 'gated-p')).called(1);
+        verifyNever(() => pairing.activate(topic: any(named: 'topic')));
       },
     );
 

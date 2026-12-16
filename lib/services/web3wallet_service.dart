@@ -6979,6 +6979,12 @@ class Web3WalletService extends IWeb3WalletService {
     if (_wcClient == null) {
       return;
     }
+    if (_hasActiveOrPendingReset || _resetInFlight != null) {
+      throw StateError(
+        'WalletConnect reset cleanup is in progress or pending; '
+        'cannot activate pairing until reset completes',
+      );
+    }
     await _wcClient!.core.pairing.activate(topic: topic);
     _reloadStores();
   }
@@ -7049,7 +7055,7 @@ class Web3WalletService extends IWeb3WalletService {
       final bool completedRemotely = await Future.any<bool>(<Future<bool>>[
         remoteOutcome,
         resetWaiter.future.then<bool>((_) => false),
-      ]);
+      ]).timeout(_inFlightPairWaitTimeout);
 
       if (!completedRemotely || isInterruptedByReset()) {
         interruptedDuringRemote = true;
@@ -7188,6 +7194,73 @@ class Web3WalletService extends IWeb3WalletService {
           'WalletConnect reset ran while deactivating pairing; '
           'reset will complete cleanup',
         );
+      }
+      if (e is TimeoutException && disconnectFuture != null) {
+        if (!disconnectSettled) {
+          _trackTimedOutTopicCleanup(topic, disconnectFuture);
+        }
+        _logger.warning(
+          'Timed out deactivating pairing $topic remotely; '
+          'purging local pairing state and key material',
+          e,
+          s,
+        );
+        _topicsNeedingPairingStorePersist.add(topic);
+        final _LocalPurgeResult purgeResult = await _purgePairingLocally(
+          topic: topic,
+          deferRelayUnsubscribe: true,
+        );
+        final bool purged = purgeResult.succeeded;
+        if (purgeResult.nonTombstoneSucceeded) {
+          _pendingPairingCleanups.remove(topic);
+        } else {
+          _pendingPairingCleanups.add(topic);
+        }
+        if (!purgeResult.tombstoneSucceeded &&
+            (prePersistedPartialTargets ||
+                _isUsingNonAuthoritativeFallbackSecureStore())) {
+          // Keep tombstone-only ownership out of the full-cleanup set so a
+          // later retrySecureStorage can flush it after local deletion.
+          _pendingTransientPairingKeyDeletions.add(topic);
+        }
+        if (isInterruptedByReset()) {
+          if (purged) {
+            _recordPendingRelayUnsubscription(topic);
+          }
+          throw StateError(
+            'WalletConnect reset ran while deactivating pairing; '
+            'reset will complete cleanup',
+          );
+        }
+        await _unsubscribeTopicInterruptible(topic);
+        if (isInterruptedByReset()) {
+          throw StateError(
+            'WalletConnect reset ran while deactivating pairing; '
+            'reset will complete cleanup',
+          );
+        }
+        if (prePersistedPartialTargets ||
+            _isUsingNonAuthoritativeFallbackSecureStore()) {
+          if (purgeResult.nonTombstoneSucceeded) {
+            // Revalidate cascaded sessions and keep transient ownership until
+            // the persisted unconfirmed-deactivation marker is reconciled.
+            await _reconcileFailedDeactivatePairingTargets(
+              topic: topic,
+              cascadedSessions: cascadedSessions,
+            );
+          } else {
+            await _reconcilePartialPendingCleanups();
+          }
+        } else if (purged) {
+          _pendingTransientPairingKeyDeletions.remove(topic);
+        }
+        if (!purged) {
+          _reloadStores();
+          rethrow;
+        }
+        _approvedProposalIds.clear();
+        _reloadStores();
+        return;
       }
       if (prePersistedPartialTargets) {
         await _reconcileFailedDeactivatePairingTargets(
