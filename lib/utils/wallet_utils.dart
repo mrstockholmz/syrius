@@ -626,8 +626,15 @@ class WalletUtils {
   /// Decrypts the wallet file at [walletPath] with [password].
   static Future<WalletFile> decryptWalletFile(
     String walletPath,
-    String password,
-  ) => WalletFile.decrypt(walletPath, password);
+    String password, {
+    PlatformCapabilities? capabilities,
+    bool allowStaleHtlcDbKey = false,
+  }) => WalletFile.decrypt(
+    walletPath,
+    password,
+    capabilities: capabilities,
+    allowStaleHtlcDbKey: allowStaleHtlcDbKey,
+  );
 
   /// Creates a new [LedgerWalletFile], persists its path, and activates it.
   static Future<void> createLedgerWalletFile(

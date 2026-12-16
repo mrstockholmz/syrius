@@ -460,6 +460,7 @@ abstract class WalletFile {
     String walletPath,
     String password, {
     PlatformCapabilities? capabilities,
+    bool allowStaleHtlcDbKey = false,
   }) async {
     final EncryptedFile encrypted = await WalletFile.read(walletPath);
     final Object? walletType = encrypted.metadata != null
@@ -471,6 +472,7 @@ abstract class WalletFile {
         encrypted,
         password,
         capabilities: capabilities,
+        allowStaleHtlcDbKey: allowStaleHtlcDbKey,
       );
     } else if (walletType == ledgerWalletType) {
       final PlatformCapabilities caps = capabilities ?? platformCapabilities;
@@ -487,6 +489,7 @@ abstract class WalletFile {
         encrypted,
         password,
         capabilities: caps,
+        allowStaleHtlcDbKey: allowStaleHtlcDbKey,
       );
     } else {
       throw WalletFileReadException(
@@ -728,6 +731,7 @@ abstract class WalletFile {
     String password, {
     PlatformCapabilities? capabilities,
     String? walletPath,
+    bool allowStaleHtlcDbKey = false,
   }) async {
     final PlatformCapabilities caps = capabilities ?? platformCapabilities;
     final bool canParallelize =
@@ -752,6 +756,9 @@ abstract class WalletFile {
       } on IncorrectPasswordException {
         // The outer payload decrypted with [password], so the wallet password
         // is verified; only the wrapped HTLC key is stale or unreadable.
+        if (allowStaleHtlcDbKey) {
+          return (payload: decrypted, htlcDbKey: null);
+        }
         throw HtlcDbKeyRekeyRequiredException(walletPath: walletPath);
       }
     }
@@ -763,6 +770,9 @@ abstract class WalletFile {
       );
       return (payload: decrypted, htlcDbKey: htlcDbKey);
     } on IncorrectPasswordException {
+      if (allowStaleHtlcDbKey) {
+        return (payload: decrypted, htlcDbKey: null);
+      }
       throw HtlcDbKeyRekeyRequiredException(walletPath: walletPath);
     }
   }
@@ -1041,6 +1051,7 @@ class KeyStoreWalletFile extends WalletFile {
     String walletPath,
     String password, {
     PlatformCapabilities? capabilities,
+    bool allowStaleHtlcDbKey = false,
   }) async {
     final EncryptedFile encrypted = await WalletFile.read(walletPath);
     return await _decryptFromEncryptedFile(
@@ -1048,6 +1059,7 @@ class KeyStoreWalletFile extends WalletFile {
       encrypted,
       password,
       capabilities: capabilities,
+      allowStaleHtlcDbKey: allowStaleHtlcDbKey,
     );
   }
 
@@ -1056,6 +1068,7 @@ class KeyStoreWalletFile extends WalletFile {
     EncryptedFile encrypted,
     String password, {
     PlatformCapabilities? capabilities,
+    bool allowStaleHtlcDbKey = false,
   }) async {
     final PerfSpan? decryptSpan = PerfTrace.startAsyncSpan('unlock_decrypt');
     try {
@@ -1076,6 +1089,7 @@ class KeyStoreWalletFile extends WalletFile {
             password,
             capabilities: capabilities,
             walletPath: walletPath,
+            allowStaleHtlcDbKey: allowStaleHtlcDbKey,
           );
       return KeyStoreWalletFile._internal(
         walletPath,
@@ -1304,6 +1318,7 @@ class LedgerWalletFile extends WalletFile {
     EncryptedFile encrypted,
     String password, {
     PlatformCapabilities? capabilities,
+    bool allowStaleHtlcDbKey = false,
   }) async {
     final PerfSpan? decryptSpan = PerfTrace.startAsyncSpan('unlock_decrypt');
     try {
@@ -1332,6 +1347,7 @@ class LedgerWalletFile extends WalletFile {
             password,
             capabilities: caps,
             walletPath: walletPath,
+            allowStaleHtlcDbKey: allowStaleHtlcDbKey,
           );
       return LedgerWalletFile._internal(
         walletPath,

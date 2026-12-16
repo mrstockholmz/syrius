@@ -1,8 +1,12 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:bloc_test/bloc_test.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hex/hex.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:path/path.dart' as path;
+import 'package:zenon_syrius_wallet_flutter/platform/platform.dart';
 import 'package:zenon_syrius_wallet_flutter/rearchitecture/features/features.dart';
 import 'package:zenon_syrius_wallet_flutter/utils/wallet_file.dart';
 import 'package:znn_sdk_dart/znn_sdk_dart.dart';
@@ -229,5 +233,107 @@ void main() {
 
       verify(walletFile.close).called(1);
     });
+
+    for (final (String label, PlatformCapabilities caps)
+        in <(String, PlatformCapabilities)>[
+          ('desktop (parallel KDF)', const RuntimePlatformCapabilities.linux()),
+          (
+            'mobile (sequential KDF)',
+            const RuntimePlatformCapabilities.android(),
+          ),
+        ]) {
+      test('imports a keystore whose wrapped HTLC key uses an older password '
+          '($label) while default decrypt stays fail-closed', () async {
+        final Directory dir = await Directory.systemTemp.createTemp(
+          'syrius-import-stale-htlc-',
+        );
+        addTearDown(() => dir.delete(recursive: true));
+        final String walletPath = path.join(dir.path, 'wallet.json');
+        final KeyStore keyStore = await KeyStore.newRandom();
+        final String mnemonic = keyStore.mnemonic!;
+        final String baseAddress =
+            (await (await keyStore.getAccount()).getAddress()).toString();
+        final List<int> originalHtlcKey = WalletFile.generateRandomHtlcDbKey();
+        await WalletFile.write(
+          walletPath,
+          'pw0',
+          HEX.decode(keyStore.entropy),
+          metadata: <String, dynamic>{
+            baseAddressKey: baseAddress,
+            walletTypeKey: keyStoreWalletType,
+            htlcDbKeyMetadataKey: await WalletFile.wrapHtlcDbKey(
+              originalHtlcKey,
+              'pw0',
+            ),
+          },
+        );
+        // Older builds changed the outer password without re-wrapping
+        // metadata['htlcDbKey'].
+        final EncryptedFile before = await WalletFile.read(walletPath);
+        final List<int> payload = await before.decrypt('pw0');
+        await WalletFile.write(
+          walletPath,
+          'pw1',
+          payload,
+          metadata: before.metadata,
+        );
+
+        // Unlock must still require explicit HTLC key recovery.
+        await expectLater(
+          WalletFile.decrypt(walletPath, 'pw1', capabilities: caps),
+          throwsA(isA<HtlcDbKeyRekeyRequiredException>()),
+        );
+
+        // Import only needs the verified mnemonic and creates a fresh
+        // keystore (with a fresh HTLC key) under a new password.
+        final DecryptWalletFileBloc bloc = DecryptWalletFileBloc(
+          capabilities: caps,
+        );
+        addTearDown(bloc.close);
+        final Future<List<DecryptWalletFileState>> states = bloc.stream
+            .take(2)
+            .toList();
+        bloc.add(DecryptWalletFileRequested(path: walletPath, password: 'pw1'));
+        final List<DecryptWalletFileState> emitted = await states;
+        expect(emitted.first, const DecryptWalletFileLoading());
+        expect(emitted.last, isA<DecryptWalletFileSuccess>());
+        final WalletFile imported =
+            (emitted.last as DecryptWalletFileSuccess).walletFile;
+        final String? extracted = await imported.access<String?>(
+          (Wallet wallet) =>
+              Future<String?>.value((wallet as KeyStore).mnemonic),
+        );
+        expect(extracted, mnemonic);
+        await imported.close();
+
+        // A wrong outer password is still rejected as an incorrect password.
+        final DecryptWalletFileBloc wrongBloc = DecryptWalletFileBloc(
+          capabilities: caps,
+        );
+        addTearDown(wrongBloc.close);
+        final Future<List<DecryptWalletFileState>> wrongStates = wrongBloc
+            .stream
+            .take(2)
+            .toList();
+        wrongBloc.add(
+          DecryptWalletFileRequested(path: walletPath, password: 'bad'),
+        );
+        final List<DecryptWalletFileState> wrongEmitted = await wrongStates;
+        expect(
+          wrongEmitted.last,
+          isA<DecryptWalletFileFailure>()
+              .having(
+                (DecryptWalletFileFailure s) => s.isIncorrectPassword,
+                'isIncorrectPassword',
+                isTrue,
+              )
+              .having(
+                (DecryptWalletFileFailure s) => s.error,
+                'error',
+                isA<IncorrectPasswordException>(),
+              ),
+        );
+      });
+    }
   });
 }

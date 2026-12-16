@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:bloc/bloc.dart';
 import 'package:bloc_concurrency/bloc_concurrency.dart';
 import 'package:equatable/equatable.dart';
+import 'package:zenon_syrius_wallet_flutter/platform/platform.dart';
 import 'package:zenon_syrius_wallet_flutter/utils/wallet_file.dart';
 import 'package:zenon_syrius_wallet_flutter/utils/wallet_utils.dart';
 import 'package:znn_sdk_dart/znn_sdk_dart.dart';
@@ -10,14 +11,28 @@ import 'package:znn_sdk_dart/znn_sdk_dart.dart';
 part 'decrypt_wallet_file_event.dart';
 part 'decrypt_wallet_file_state.dart';
 
-/// BLoC responsible for decrypting an encrypted wallet file.
+/// BLoC responsible for decrypting an encrypted wallet file for keystore
+/// import.
+///
+/// Import only extracts the recovery phrase and creates a fresh keystore
+/// (with a freshly wrapped HTLC key) under a new password, so a stale
+/// `metadata['htlcDbKey']` from an older password change does not block
+/// decryption once the outer password is verified.
 class DecryptWalletFileBloc
     extends Bloc<DecryptWalletFileEvent, DecryptWalletFileState> {
   /// Creates a [DecryptWalletFileBloc].
   DecryptWalletFileBloc({
     Future<WalletFile> Function(String path, String password)?
     decryptWalletFile,
-  }) : _decryptWalletFile = decryptWalletFile ?? WalletUtils.decryptWalletFile,
+    PlatformCapabilities? capabilities,
+  }) : _decryptWalletFile =
+           decryptWalletFile ??
+           ((String path, String password) => WalletUtils.decryptWalletFile(
+             path,
+             password,
+             capabilities: capabilities,
+             allowStaleHtlcDbKey: true,
+           )),
        super(const DecryptWalletFileInitial()) {
     on<DecryptWalletFileRequested>(
       _onDecryptRequested,
