@@ -47,6 +47,8 @@ class _MockPairingStore extends Mock implements IPairingStore {}
 
 class _MockSessionStore extends Mock implements ISessions {}
 
+class _MockProposalStore extends Mock implements IGenericStore<ProposalData> {}
+
 class _MockCoreStorage extends Mock implements IStore<Map<String, dynamic>> {}
 
 class _MockCrypto extends Mock implements ICrypto {}
@@ -154,6 +156,25 @@ SessionData _buildSession({
   );
 }
 
+ProposalData _buildProposal({required int id, required String pairingTopic}) {
+  return ProposalData(
+    id: id,
+    expiry: DateTime.now().millisecondsSinceEpoch ~/ 1000 + 300,
+    relays: <Relay>[Relay(ReownConstants.RELAYER_DEFAULT_PROTOCOL)],
+    proposer: const ConnectionMetadata(
+      publicKey: 'peer',
+      metadata: PairingMetadata(
+        name: 'Test dApp',
+        description: 'dApp',
+        url: 'https://example.invalid',
+      ),
+    ),
+    requiredNamespaces: const <String, RequiredNamespace>{},
+    optionalNamespaces: const <String, RequiredNamespace>{},
+    pairingTopic: pairingTopic,
+  );
+}
+
 void main() {
   setUpAll(() {
     registerFallbackValue(const JsonRpcResponse<dynamic>(id: 0));
@@ -171,6 +192,7 @@ void main() {
     late _MockPairing pairing;
     late _MockPairingStore pairingStore;
     late _MockSessionStore sessionStore;
+    late _MockProposalStore proposalStore;
     late _MockCoreStorage coreStorage;
     late _MockCrypto crypto;
     late _MockKeyChainStore keyChainStore;
@@ -215,6 +237,7 @@ void main() {
       pairing = _MockPairing();
       pairingStore = _MockPairingStore();
       sessionStore = _MockSessionStore();
+      proposalStore = _MockProposalStore();
       coreStorage = _MockCoreStorage();
       crypto = _MockCrypto();
       keyChainStore = _MockKeyChainStore();
@@ -269,6 +292,9 @@ void main() {
       when(() => sessionStore.persist()).thenAnswer((_) async {});
       when(() => walletKit.pairings).thenReturn(pairingStore);
       when(() => walletKit.sessions).thenReturn(sessionStore);
+      when(() => walletKit.proposals).thenReturn(proposalStore);
+      when(() => proposalStore.delete(any())).thenAnswer((_) async {});
+      when(proposalStore.persist).thenAnswer((_) async {});
 
       when(() => relayClient.onRelayClientConnect).thenReturn(onRelayConnect);
       when(
@@ -9630,6 +9656,637 @@ void main() {
         service.pendingRelayUnsubscriptionTopics,
         isNot(contains('expired-upstream-t')),
       );
+    });
+
+    test('purges matching proposals and sessions when pairing deletion is '
+        'skipped, without touching unrelated records', () async {
+      final int now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final List<PairingInfo> livePairings = <PairingInfo>[
+        PairingInfo(
+          topic: 'hung-p1',
+          expiry: now + 3600,
+          relay: Relay(ReownConstants.RELAYER_DEFAULT_PROTOCOL),
+          active: true,
+        ),
+        PairingInfo(
+          topic: 'skipped-p2',
+          expiry: now + 3600,
+          relay: Relay(ReownConstants.RELAYER_DEFAULT_PROTOCOL),
+          active: true,
+        ),
+      ];
+      final Map<String, ProposalData> proposals = <String, ProposalData>{
+        '101': _buildProposal(id: 101, pairingTopic: 'hung-p1'),
+        '102': _buildProposal(id: 102, pairingTopic: 'skipped-p2'),
+        '103': _buildProposal(id: 103, pairingTopic: 'unrelated-p'),
+      };
+      activeSessions.addAll(<String, SessionData>{
+        'hung-s': _buildSession(
+          topic: 'hung-s',
+          pairingTopic: 'hung-p1',
+          selfPublicKey: 'pk-hung',
+        ),
+        'skipped-s': _buildSession(
+          topic: 'skipped-s',
+          pairingTopic: 'skipped-p2',
+          selfPublicKey: 'pk-skipped',
+        ),
+        'unrelated-s': _buildSession(
+          topic: 'unrelated-s',
+          pairingTopic: 'unrelated-p',
+          selfPublicKey: 'pk-unrelated',
+        ),
+      });
+      final Completer<void> hungPairing = Completer<void>();
+
+      when(
+        pairingStore.getAll,
+      ).thenAnswer((_) => List<PairingInfo>.from(livePairings));
+      when(() => pairingStore.delete(any())).thenAnswer((Invocation i) async {
+        livePairings.removeWhere(
+          (PairingInfo p) => p.topic == i.positionalArguments[0],
+        );
+      });
+      when(() => sessionStore.delete(any())).thenAnswer((Invocation i) async {
+        activeSessions.remove(i.positionalArguments[0]);
+      });
+      when(
+        () => walletKit.getPendingSessionProposals(),
+      ).thenAnswer((_) => Map<String, ProposalData>.from(proposals));
+      when(() => proposalStore.delete(any())).thenAnswer((Invocation i) async {
+        proposals.remove(i.positionalArguments[0]);
+      });
+      when(
+        () => walletKit.getSessionsForPairing(
+          pairingTopic: any(named: 'pairingTopic'),
+        ),
+      ).thenAnswer((Invocation i) {
+        final String pairingTopic =
+            i.namedArguments[const Symbol('pairingTopic')] as String;
+        return Map<String, SessionData>.fromEntries(
+          activeSessions.entries.where(
+            (MapEntry<String, SessionData> entry) =>
+                entry.value.pairingTopic == pairingTopic,
+          ),
+        );
+      });
+      when(
+        () => pairing.disconnect(topic: 'hung-p1'),
+      ).thenAnswer((_) => hungPairing.future);
+
+      final Web3WalletService service = Web3WalletService(
+        walletKit: walletKit,
+        chainResolver: (String _) => nomService,
+        inFlightPairWaitTimeout: const Duration(milliseconds: 60),
+      );
+      addTearDown(() async {
+        if (!hungPairing.isCompleted) hungPairing.complete();
+        await service.onDispose();
+      });
+      service.create();
+      await service.init();
+
+      // The hung topic consumes the shared budget, so skipped-p2 is purged
+      // without core.pairing.disconnect and therefore without onPairingDelete.
+      await service.disconnectAllPairings();
+
+      verifyNever(() => pairing.disconnect(topic: 'skipped-p2'));
+      expect(proposals.keys, equals(<String>['103']));
+      expect(activeSessions.keys, equals(<String>['unrelated-s']));
+      verifyNever(
+        () => walletKit.disconnectSession(
+          topic: any(named: 'topic'),
+          reason: any(named: 'reason'),
+        ),
+      );
+
+      // A later sweep skips hung-p1 because its original operation is still
+      // pending. The same local cascade must remove newly observed records.
+      livePairings.add(
+        PairingInfo(
+          topic: 'hung-p1',
+          expiry: now + 3600,
+          relay: Relay(ReownConstants.RELAYER_DEFAULT_PROTOCOL),
+          active: true,
+        ),
+      );
+      proposals['201'] = _buildProposal(id: 201, pairingTopic: 'hung-p1');
+      activeSessions['hung-s-2'] = _buildSession(
+        topic: 'hung-s-2',
+        pairingTopic: 'hung-p1',
+        selfPublicKey: 'pk-hung-2',
+      );
+
+      await service.disconnectAllPairings();
+
+      expect(proposals.keys, equals(<String>['103']));
+      expect(activeSessions.keys, equals(<String>['unrelated-s']));
+      expect(proposals['103']!.pairingTopic, equals('unrelated-p'));
+      expect(
+        activeSessions['unrelated-s']!.pairingTopic,
+        equals('unrelated-p'),
+      );
+    });
+
+    test('full reset deletes an orphaned pending proposal even when its '
+        'pairing record is already absent', () async {
+      final Map<String, ProposalData> proposals = <String, ProposalData>{
+        '601': _buildProposal(id: 601, pairingTopic: 'orphan-p'),
+      };
+      final Map<String, Map<String, dynamic>> persistedStorage =
+          <String, Map<String, dynamic>>{};
+
+      when(() => coreStorage.has(any())).thenAnswer(
+        (Invocation i) =>
+            persistedStorage.containsKey(i.positionalArguments[0]),
+      );
+      when(() => coreStorage.get(any())).thenAnswer(
+        (Invocation i) => persistedStorage[i.positionalArguments[0]],
+      );
+      when(() => coreStorage.set(any(), any())).thenAnswer((
+        Invocation i,
+      ) async {
+        persistedStorage[i.positionalArguments[0] as String] =
+            Map<String, dynamic>.from(
+              i.positionalArguments[1] as Map<String, dynamic>,
+            );
+      });
+      when(() => coreStorage.delete(any())).thenAnswer((Invocation i) async {
+        persistedStorage.remove(i.positionalArguments[0]);
+      });
+      when(
+        () => walletKit.getPendingSessionProposals(),
+      ).thenAnswer((_) => Map<String, ProposalData>.from(proposals));
+      when(() => proposalStore.delete(any())).thenAnswer((Invocation i) async {
+        proposals.remove(i.positionalArguments[0]);
+      });
+
+      final Web3WalletService service = buildService();
+      addTearDown(service.onDispose);
+      service.create();
+      await service.init();
+      await service.disconnectEverything();
+
+      expect(proposals, isEmpty);
+      verify(() => pairingStore.delete('orphan-p')).called(1);
+      expect(
+        persistedStorage.containsKey(Web3WalletService.pendingResetStorageKey),
+        isFalse,
+      );
+    });
+
+    test('full reset deletes proposals whose offline pairing needs a local '
+        'purge before clearing the reset marker', () async {
+      final int now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final List<PairingInfo> livePairings = <PairingInfo>[
+        PairingInfo(
+          topic: 'reset-p',
+          expiry: now + 3600,
+          relay: Relay(ReownConstants.RELAYER_DEFAULT_PROTOCOL),
+          active: true,
+        ),
+      ];
+      final Map<String, ProposalData> proposals = <String, ProposalData>{
+        '301': _buildProposal(id: 301, pairingTopic: 'reset-p'),
+      };
+      final Map<String, Map<String, dynamic>> persistedStorage =
+          <String, Map<String, dynamic>>{};
+      activeSessions['reset-s'] = _buildSession(
+        topic: 'reset-s',
+        pairingTopic: 'reset-p',
+        selfPublicKey: 'pk-reset',
+      );
+
+      when(() => coreStorage.has(any())).thenAnswer(
+        (Invocation i) =>
+            persistedStorage.containsKey(i.positionalArguments[0]),
+      );
+      when(() => coreStorage.get(any())).thenAnswer(
+        (Invocation i) => persistedStorage[i.positionalArguments[0]],
+      );
+      when(() => coreStorage.set(any(), any())).thenAnswer((
+        Invocation i,
+      ) async {
+        persistedStorage[i.positionalArguments[0]
+            as String] = Map<String, dynamic>.from(
+          i.positionalArguments[1] as Map<String, dynamic>,
+        );
+      });
+      when(() => coreStorage.delete(any())).thenAnswer((Invocation i) async {
+        persistedStorage.remove(i.positionalArguments[0]);
+      });
+      when(
+        pairingStore.getAll,
+      ).thenAnswer((_) => List<PairingInfo>.from(livePairings));
+      when(() => pairingStore.delete(any())).thenAnswer((Invocation i) async {
+        livePairings.removeWhere(
+          (PairingInfo p) => p.topic == i.positionalArguments[0],
+        );
+      });
+      when(() => sessionStore.delete(any())).thenAnswer((Invocation i) async {
+        activeSessions.remove(i.positionalArguments[0]);
+      });
+      when(
+        () => walletKit.getPendingSessionProposals(),
+      ).thenAnswer((_) => Map<String, ProposalData>.from(proposals));
+      when(() => proposalStore.delete(any())).thenAnswer((Invocation i) async {
+        proposals.remove(i.positionalArguments[0]);
+      });
+      when(
+        () => pairing.disconnect(topic: 'reset-p'),
+      ).thenThrow(StateError('offline'));
+
+      final Web3WalletService service = buildService();
+      addTearDown(service.onDispose);
+      service.create();
+      await service.init();
+      await service.disconnectEverything();
+
+      expect(proposals, isEmpty);
+      expect(activeSessions, isEmpty);
+      expect(livePairings, isEmpty);
+      expect(
+        persistedStorage.containsKey(Web3WalletService.pendingResetStorageKey),
+        isFalse,
+      );
+    });
+
+    test('retries proposal-store persistence after a local pairing purge '
+        'delete removes memory state but fails to persist', () async {
+      final int now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final List<PairingInfo> livePairings = <PairingInfo>[
+        PairingInfo(
+          topic: 'retry-p',
+          expiry: now + 3600,
+          relay: Relay(ReownConstants.RELAYER_DEFAULT_PROTOCOL),
+          active: true,
+        ),
+      ];
+      final Map<String, ProposalData> proposals = <String, ProposalData>{
+        '401': _buildProposal(id: 401, pairingTopic: 'retry-p'),
+      };
+      Set<String> persistedProposalIds = <String>{'401'};
+      bool failDelete = true;
+
+      when(
+        pairingStore.getAll,
+      ).thenAnswer((_) => List<PairingInfo>.from(livePairings));
+      when(() => pairingStore.delete(any())).thenAnswer((Invocation i) async {
+        livePairings.removeWhere(
+          (PairingInfo p) => p.topic == i.positionalArguments[0],
+        );
+      });
+      when(
+        () => walletKit.getPendingSessionProposals(),
+      ).thenAnswer((_) => Map<String, ProposalData>.from(proposals));
+      when(() => proposalStore.delete(any())).thenAnswer((Invocation i) async {
+        proposals.remove(i.positionalArguments[0]);
+        if (failDelete) {
+          failDelete = false;
+          throw StateError('proposal persistence failed');
+        }
+      });
+      when(proposalStore.persist).thenAnswer((_) async {
+        persistedProposalIds = proposals.keys.toSet();
+      });
+      when(
+        () => pairing.disconnect(topic: 'retry-p'),
+      ).thenThrow(StateError('offline'));
+
+      final Web3WalletService service = buildService();
+      addTearDown(service.onDispose);
+      service.create();
+      await service.init();
+
+      await service.disconnectAllPairings();
+      expect(proposals, isEmpty);
+      expect(persistedProposalIds, equals(<String>{'401'}));
+
+      // The first purge remains a residual target. Its retry must flush the
+      // already-deleted proposal even though getPendingSessionProposals is
+      // empty.
+      await service.disconnectAllPairings();
+      expect(persistedProposalIds, isEmpty);
+      verify(proposalStore.persist).called(1);
+
+      await service.disconnectAllPairings();
+      verifyNever(proposalStore.persist);
+    });
+
+    test('flushes a pending proposal deletion when a later pairing retry '
+        'completes remotely', () async {
+      final int now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final List<PairingInfo> livePairings = <PairingInfo>[
+        PairingInfo(
+          topic: 'remote-retry-p',
+          expiry: now + 3600,
+          relay: Relay(ReownConstants.RELAYER_DEFAULT_PROTOCOL),
+          active: true,
+        ),
+      ];
+      final Map<String, ProposalData> proposals = <String, ProposalData>{
+        '451': _buildProposal(id: 451, pairingTopic: 'remote-retry-p'),
+      };
+      Set<String> persistedProposalIds = <String>{'451'};
+      bool failProposalDelete = true;
+      bool offline = true;
+
+      when(
+        pairingStore.getAll,
+      ).thenAnswer((_) => List<PairingInfo>.from(livePairings));
+      when(() => pairingStore.delete(any())).thenAnswer((Invocation i) async {
+        livePairings.removeWhere(
+          (PairingInfo p) => p.topic == i.positionalArguments[0],
+        );
+      });
+      when(
+        () => walletKit.getPendingSessionProposals(),
+      ).thenAnswer((_) => Map<String, ProposalData>.from(proposals));
+      when(() => proposalStore.delete(any())).thenAnswer((Invocation i) async {
+        proposals.remove(i.positionalArguments[0]);
+        if (failProposalDelete) {
+          failProposalDelete = false;
+          throw StateError('proposal persistence failed');
+        }
+      });
+      when(proposalStore.persist).thenAnswer((_) async {
+        persistedProposalIds = proposals.keys.toSet();
+      });
+      when(
+        () => pairing.disconnect(topic: 'remote-retry-p'),
+      ).thenAnswer((_) async {
+        if (offline) throw StateError('offline');
+      });
+
+      final Web3WalletService service = buildService();
+      addTearDown(service.onDispose);
+      service.create();
+      await service.init();
+
+      await service.disconnectAllPairings();
+      expect(proposals, isEmpty);
+      expect(persistedProposalIds, equals(<String>{'451'}));
+
+      // The proposal is already absent from memory, so the SDK's successful
+      // pairing-delete event cannot flush it. The pairing purge must do so.
+      offline = false;
+      livePairings.add(
+        PairingInfo(
+          topic: 'remote-retry-p',
+          expiry: now + 3600,
+          relay: Relay(ReownConstants.RELAYER_DEFAULT_PROTOCOL),
+          active: true,
+        ),
+      );
+      await service.disconnectAllPairings();
+
+      expect(persistedProposalIds, isEmpty);
+      verify(proposalStore.persist).called(1);
+    });
+
+    test('finishes a pending session purge when a later pairing retry '
+        'completes remotely', () async {
+      final int now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final List<PairingInfo> livePairings = <PairingInfo>[
+        PairingInfo(
+          topic: 'remote-session-retry-p',
+          expiry: now + 3600,
+          relay: Relay(ReownConstants.RELAYER_DEFAULT_PROTOCOL),
+          active: true,
+        ),
+      ];
+      activeSessions['remote-retry-s'] = _buildSession(
+        topic: 'remote-retry-s',
+        pairingTopic: 'remote-session-retry-p',
+        selfPublicKey: 'pk-remote-retry',
+      );
+      Set<String> persistedSessionTopics = <String>{'remote-retry-s'};
+      bool failSessionDelete = true;
+      bool offline = true;
+
+      when(
+        pairingStore.getAll,
+      ).thenAnswer((_) => List<PairingInfo>.from(livePairings));
+      when(() => pairingStore.delete(any())).thenAnswer((Invocation i) async {
+        livePairings.removeWhere(
+          (PairingInfo p) => p.topic == i.positionalArguments[0],
+        );
+      });
+      when(() => sessionStore.delete(any())).thenAnswer((Invocation i) async {
+        activeSessions.remove(i.positionalArguments[0]);
+        if (failSessionDelete) {
+          failSessionDelete = false;
+          throw StateError('session persistence failed');
+        }
+      });
+      when(sessionStore.persist).thenAnswer((_) async {
+        persistedSessionTopics = activeSessions.keys.toSet();
+      });
+      when(
+        () => pairing.disconnect(topic: 'remote-session-retry-p'),
+      ).thenAnswer((_) async {
+        if (offline) throw StateError('offline');
+      });
+
+      final Web3WalletService service = buildService();
+      addTearDown(service.onDispose);
+      service.create();
+      await service.init();
+
+      await service.disconnectAllPairings();
+      expect(activeSessions, isEmpty);
+      expect(persistedSessionTopics, equals(<String>{'remote-retry-s'}));
+
+      // The SDK event cannot see the already-evicted session. A pending local
+      // pairing retry must finish its cached dependent cleanup even when the
+      // pairing's own remote disconnect now succeeds.
+      offline = false;
+      livePairings.add(
+        PairingInfo(
+          topic: 'remote-session-retry-p',
+          expiry: now + 3600,
+          relay: Relay(ReownConstants.RELAYER_DEFAULT_PROTOCOL),
+          active: true,
+        ),
+      );
+      await service.disconnectAllPairings();
+
+      expect(persistedSessionTopics, isEmpty);
+      verify(sessionStore.persist).called(1);
+    });
+
+    test('retries session-store persistence after a local cascade removes '
+        'memory state before the delete fails to persist', () async {
+      final int now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final List<PairingInfo> livePairings = <PairingInfo>[
+        PairingInfo(
+          topic: 'session-retry-p',
+          expiry: now + 3600,
+          relay: Relay(ReownConstants.RELAYER_DEFAULT_PROTOCOL),
+          active: true,
+        ),
+      ];
+      activeSessions['retry-s'] = _buildSession(
+        topic: 'retry-s',
+        pairingTopic: 'session-retry-p',
+        selfPublicKey: 'pk-retry',
+      );
+      Set<String> persistedSessionTopics = <String>{'retry-s'};
+      bool failDelete = true;
+
+      when(
+        pairingStore.getAll,
+      ).thenAnswer((_) => List<PairingInfo>.from(livePairings));
+      when(() => pairingStore.delete(any())).thenAnswer((Invocation i) async {
+        livePairings.removeWhere(
+          (PairingInfo p) => p.topic == i.positionalArguments[0],
+        );
+      });
+      when(() => sessionStore.delete(any())).thenAnswer((Invocation i) async {
+        activeSessions.remove(i.positionalArguments[0]);
+        if (failDelete) {
+          failDelete = false;
+          throw StateError('session persistence failed');
+        }
+      });
+      when(sessionStore.persist).thenAnswer((_) async {
+        persistedSessionTopics = activeSessions.keys.toSet();
+      });
+      when(
+        () => pairing.disconnect(topic: 'session-retry-p'),
+      ).thenThrow(StateError('offline'));
+
+      final Web3WalletService service = buildService();
+      addTearDown(service.onDispose);
+      service.create();
+      await service.init();
+
+      await service.disconnectAllPairings();
+      expect(activeSessions, isEmpty);
+      expect(persistedSessionTopics, equals(<String>{'retry-s'}));
+
+      // The residual pairing retry must retain the cached association after
+      // the session record has left memory, then flush its store deletion.
+      await service.disconnectAllPairings();
+      expect(persistedSessionTopics, isEmpty);
+      verify(sessionStore.persist).called(1);
+    });
+
+    test('bulk local pairing purge resumes a pending standalone session '
+        'cleanup even when the pairing itself was not pending', () async {
+      final int now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final List<PairingInfo> livePairings = <PairingInfo>[
+        PairingInfo(
+          topic: 'standalone-bulk-p',
+          expiry: now + 3600,
+          relay: Relay(ReownConstants.RELAYER_DEFAULT_PROTOCOL),
+          active: true,
+        ),
+      ];
+      activeSessions['standalone-s'] = _buildSession(
+        topic: 'standalone-s',
+        pairingTopic: 'standalone-bulk-p',
+        selfPublicKey: 'pk-standalone',
+      );
+      bool failKeyPairDelete = true;
+
+      when(
+        pairingStore.getAll,
+      ).thenAnswer((_) => List<PairingInfo>.from(livePairings));
+      when(() => pairingStore.delete(any())).thenAnswer((Invocation i) async {
+        livePairings.removeWhere(
+          (PairingInfo p) => p.topic == i.positionalArguments[0],
+        );
+      });
+      when(() => sessionStore.delete('standalone-s')).thenAnswer((_) async {
+        activeSessions.remove('standalone-s');
+      });
+      when(
+        () => crypto.deleteKeyPair('pk-standalone'),
+      ).thenAnswer((_) async {
+        if (failKeyPairDelete) {
+          failKeyPairDelete = false;
+          throw StateError('keychain temporarily locked');
+        }
+      });
+      when(
+        () => walletKit.disconnectSession(
+          topic: 'standalone-s',
+          reason: any(named: 'reason'),
+        ),
+      ).thenThrow(StateError('relay offline'));
+      when(
+        () => pairing.disconnect(topic: 'standalone-bulk-p'),
+      ).thenThrow(StateError('relay offline'));
+
+      final Web3WalletService service = buildService();
+      addTearDown(service.onDispose);
+      service.create();
+      await service.init();
+
+      await expectLater(
+        service.disconnectSession(topic: 'standalone-s'),
+        throwsStateError,
+      );
+      expect(activeSessions, isEmpty);
+
+      // Only the session is pending now. The bulk purge must use the cached
+      // pairing association to resume its key cleanup, not just live queries.
+      await service.disconnectAllPairings();
+
+      verify(() => crypto.deleteKeyPair('pk-standalone')).called(2);
+      expect(livePairings, isEmpty);
+    });
+
+    test('successful remote pairing deletion leaves dependent cleanup to the '
+        'SDK event instead of running a second local cascade', () async {
+      final int now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final List<PairingInfo> livePairings = <PairingInfo>[
+        PairingInfo(
+          topic: 'remote-p',
+          expiry: now + 3600,
+          relay: Relay(ReownConstants.RELAYER_DEFAULT_PROTOCOL),
+          active: true,
+        ),
+      ];
+      final Map<String, ProposalData> proposals = <String, ProposalData>{
+        '501': _buildProposal(id: 501, pairingTopic: 'remote-p'),
+      };
+      activeSessions['remote-s'] = _buildSession(
+        topic: 'remote-s',
+        pairingTopic: 'remote-p',
+        selfPublicKey: 'pk-remote',
+      );
+
+      when(
+        pairingStore.getAll,
+      ).thenAnswer((_) => List<PairingInfo>.from(livePairings));
+      when(() => pairingStore.delete(any())).thenAnswer((Invocation i) async {
+        livePairings.removeWhere(
+          (PairingInfo p) => p.topic == i.positionalArguments[0],
+        );
+      });
+      when(
+        () => walletKit.getPendingSessionProposals(),
+      ).thenReturn(Map<String, ProposalData>.from(proposals));
+
+      final Web3WalletService service = buildService();
+      addTearDown(service.onDispose);
+      service.create();
+      await service.init();
+      await service.disconnectAllPairings();
+
+      verify(() => pairing.disconnect(topic: 'remote-p')).called(1);
+      verifyNever(() => proposalStore.delete(any()));
+      verifyNever(() => sessionStore.delete('remote-s'));
+      verifyNever(
+        () => walletKit.disconnectSession(
+          topic: 'remote-s',
+          reason: any(named: 'reason'),
+        ),
+      );
+      expect(proposals.keys, equals(<String>['501']));
+      expect(activeSessions.keys, equals(<String>['remote-s']));
     });
 
     test('bounds hung core.pairing.disconnect in _disconnectPairingsInternal '

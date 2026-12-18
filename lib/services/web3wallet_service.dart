@@ -255,6 +255,7 @@ class Web3WalletService extends IWeb3WalletService {
   static const int _maxKnownSessionMetadataEntries = 512;
   final Set<String> _topicsNeedingSessionStorePersist = <String>{};
   final Set<String> _topicsNeedingPairingStorePersist = <String>{};
+  final Set<String> _topicsNeedingProposalStorePersist = <String>{};
 
   final Set<int> _approvedProposalIds = <int>{};
   final Set<int> _proposalIdsInFlight = <int>{};
@@ -5730,6 +5731,7 @@ class Web3WalletService extends IWeb3WalletService {
     _knownSessionPairingTopics.clear();
     _topicsNeedingSessionStorePersist.clear();
     _topicsNeedingPairingStorePersist.clear();
+    _topicsNeedingProposalStorePersist.clear();
     _pendingDisconnectEverything = false;
     _resetInFlight = null;
     _pendingRecoveryRelayDisconnect = null;
@@ -7212,6 +7214,19 @@ class Web3WalletService extends IWeb3WalletService {
     }
   }
 
+  bool _hasPendingSessionCleanupForPairing(String pairingTopic) {
+    for (final MapEntry<String, String> entry
+        in _knownSessionPairingTopics.entries) {
+      if (entry.value == pairingTopic &&
+          (_topicsNeedingSessionStorePersist.contains(entry.key) ||
+              _pendingSessionCleanups.containsKey(entry.key) ||
+              _pendingTransientSessionKeyDeletions.containsKey(entry.key))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   Map<String, String> _collectLiveSessionsForPairing(
     String pairingTopic, {
     bool includeCached = false,
@@ -7910,6 +7925,7 @@ class Web3WalletService extends IWeb3WalletService {
   Future<_LocalPurgeResult> _purgePairingLocally({
     required String topic,
     bool deferRelayUnsubscribe = false,
+    bool deleteAssociatedProposals = false,
   }) async {
     if (_wcClient == null) {
       return const _LocalPurgeResult(
@@ -7920,6 +7936,7 @@ class Web3WalletService extends IWeb3WalletService {
 
     final bool trackTransientKeyDeletions =
         _isUsingNonAuthoritativeFallbackSecureStore();
+    bool proposalStoreSucceeded = true;
     bool pairingStoreSucceeded = true;
     bool cryptoDeleteSucceeded = true;
     bool keyChainPersistSucceeded = true;
@@ -7927,6 +7944,33 @@ class Web3WalletService extends IWeb3WalletService {
     bool expirerDeleteSucceeded = true;
     bool expirerPersistSucceeded = true;
 
+    try {
+      if (deleteAssociatedProposals) {
+        final List<ProposalData> associatedProposals = _wcClient!
+            .getPendingSessionProposals()
+            .values
+            .where((ProposalData proposal) => proposal.pairingTopic == topic)
+            .toList();
+        for (final ProposalData proposal in associatedProposals) {
+          await _wcClient!.proposals.delete(proposal.id.toString());
+        }
+      }
+      // A previous local delete may already have evicted the proposal from
+      // memory. Flush it even when this retry's remote disconnect succeeds and
+      // the SDK event therefore owns the remaining dependent cleanup.
+      if (_topicsNeedingProposalStorePersist.contains(topic)) {
+        await _wcClient!.proposals.persist();
+        _topicsNeedingProposalStorePersist.remove(topic);
+      }
+    } on Object catch (e, s) {
+      proposalStoreSucceeded = false;
+      _topicsNeedingProposalStorePersist.add(topic);
+      _logger.warning(
+        'Failed deleting proposals associated with pairing $topic',
+        e,
+        s,
+      );
+    }
     try {
       await _wcClient!.pairings.delete(topic);
       _provisionalPairingTopics.remove(topic);
@@ -8004,6 +8048,7 @@ class Web3WalletService extends IWeb3WalletService {
 
     return _LocalPurgeResult(
       nonTombstoneSucceeded:
+          proposalStoreSucceeded &&
           pairingStoreSucceeded &&
           cryptoDeleteSucceeded &&
           keyChainPersistSucceeded &&
@@ -8011,6 +8056,50 @@ class Web3WalletService extends IWeb3WalletService {
           expirerPersistSucceeded,
       tombstoneSucceeded: transientTombstoneSucceeded,
     );
+  }
+
+  Future<bool> _purgeSessionsForLocallyDeletedPairing({
+    required Map<String, String> cascadedSessions,
+    required bool trackTransientKeyDeletions,
+    required Set<String> topicsToUnsubscribe,
+    Completer<void>? interruptSignal,
+    Map<String, String>? confirmedCascadedSessionsOut,
+    Map<String, String>? failedCascadedSessionsOut,
+    Map<String, String>? unfinishedCascadedSessionsOut,
+  }) async {
+    bool nonTombstoneSucceeded = true;
+    for (final MapEntry<String, String> entry in cascadedSessions.entries) {
+      if (interruptSignal?.isCompleted ?? false) {
+        nonTombstoneSucceeded = false;
+        _pendingSessionCleanups[entry.key] = entry.value;
+        unfinishedCascadedSessionsOut?[entry.key] = entry.value;
+        continue;
+      }
+      final _LocalPurgeResult purgeResult = await _purgeSessionLocally(
+        topic: entry.key,
+        publicKey: entry.value,
+        deferRelayUnsubscribe: true,
+      );
+      topicsToUnsubscribe.add(entry.key);
+      if (purgeResult.succeeded) {
+        _pendingSessionCleanups.remove(entry.key);
+        _pendingTransientSessionKeyDeletions.remove(entry.key);
+        confirmedCascadedSessionsOut?[entry.key] = entry.value;
+        continue;
+      }
+      if (!purgeResult.nonTombstoneSucceeded) {
+        nonTombstoneSucceeded = false;
+        _pendingSessionCleanups[entry.key] = entry.value;
+        unfinishedCascadedSessionsOut?[entry.key] = entry.value;
+      }
+      if (!purgeResult.tombstoneSucceeded &&
+          (trackTransientKeyDeletions ||
+              _isUsingNonAuthoritativeFallbackSecureStore())) {
+        _pendingTransientSessionKeyDeletions[entry.key] = entry.value;
+        failedCascadedSessionsOut?[entry.key] = entry.value;
+      }
+    }
+    return nonTombstoneSucceeded;
   }
 
   String? _extractPairingTopicFromUri(Uri uri) {
@@ -8651,8 +8740,17 @@ class Web3WalletService extends IWeb3WalletService {
 
     try {
       for (final PairingInfo pairing in pairingsByTopic.values) {
+        final bool retryingLocalPairingCleanup = _pendingPairingCleanups
+            .contains(pairing.topic);
+        final bool resumeLocalDependentCleanup =
+            retryingLocalPairingCleanup ||
+            _hasPendingSessionCleanupForPairing(pairing.topic);
         final Map<String, String> cascadedSessions =
-            _collectLiveSessionsForPairing(pairing.topic);
+            _collectLiveSessionsForPairing(
+              pairing.topic,
+              includeCached: resumeLocalDependentCleanup,
+            );
+        bool remotePairingDeleteCompleted = false;
         for (final Set<String> swept in _inFlightPairSweptTopics) {
           swept.add(pairing.topic);
         }
@@ -8708,6 +8806,7 @@ class Web3WalletService extends IWeb3WalletService {
                 unfinishedNonTombstoneOut?.add(pairing.topic);
                 continue;
               }
+              remotePairingDeleteCompleted = true;
               _topicsNeedingPairingStorePersist.remove(pairing.topic);
               _recordUnconfirmedRelayUnsubscribeIfNeeded(client, pairing.topic);
             } on Object catch (e, s) {
@@ -8745,6 +8844,8 @@ class Web3WalletService extends IWeb3WalletService {
         final _LocalPurgeResult purgeResult = await _purgePairingLocally(
           topic: pairing.topic,
           deferRelayUnsubscribe: true,
+          deleteAssociatedProposals:
+              !remotePairingDeleteCompleted || retryingLocalPairingCleanup,
         );
         if (purgeResult.succeeded) {
           _topicsNeedingPairingStorePersist.remove(pairing.topic);
@@ -8760,7 +8861,22 @@ class Web3WalletService extends IWeb3WalletService {
             failedTransientPairingsOut?.add(pairing.topic);
           }
         }
-        if (cascadedSessions.isNotEmpty &&
+        if (!remotePairingDeleteCompleted || resumeLocalDependentCleanup) {
+          final bool cascadedNonTombstoneSucceeded =
+              await _purgeSessionsForLocallyDeletedPairing(
+                cascadedSessions: cascadedSessions,
+                trackTransientKeyDeletions: trackTransientKeyDeletions,
+                topicsToUnsubscribe: topicsToUnsubscribe,
+                interruptSignal: interruptSignal,
+                confirmedCascadedSessionsOut: confirmedCascadedSessionsOut,
+                failedCascadedSessionsOut: failedCascadedSessionsOut,
+                unfinishedCascadedSessionsOut: unfinishedCascadedSessionsOut,
+              );
+          if (!cascadedNonTombstoneSucceeded) {
+            unfinishedPairings.add(pairing.topic);
+            unfinishedNonTombstoneOut?.add(pairing.topic);
+          }
+        } else if (cascadedSessions.isNotEmpty &&
             (trackTransientKeyDeletions ||
                 _isUsingNonAuthoritativeFallbackSecureStore())) {
           for (final MapEntry<String, String> entry
@@ -8812,9 +8928,12 @@ class Web3WalletService extends IWeb3WalletService {
           unfinishedNonTombstoneOut?.add(topic);
           continue;
         }
+        final Map<String, String> cascadedSessions =
+            _collectLiveSessionsForPairing(topic, includeCached: true);
         final _LocalPurgeResult purgeResult = await _purgePairingLocally(
           topic: topic,
           deferRelayUnsubscribe: true,
+          deleteAssociatedProposals: true,
         );
         if (purgeResult.succeeded) {
           purgedTopicsOut?.add(topic);
@@ -8828,6 +8947,20 @@ class Web3WalletService extends IWeb3WalletService {
                   _isUsingNonAuthoritativeFallbackSecureStore())) {
             failedTransientPairingsOut?.add(topic);
           }
+        }
+        final bool cascadedNonTombstoneSucceeded =
+            await _purgeSessionsForLocallyDeletedPairing(
+              cascadedSessions: cascadedSessions,
+              trackTransientKeyDeletions: trackTransientKeyDeletions,
+              topicsToUnsubscribe: topicsToUnsubscribe,
+              interruptSignal: interruptSignal,
+              confirmedCascadedSessionsOut: confirmedCascadedSessionsOut,
+              failedCascadedSessionsOut: failedCascadedSessionsOut,
+              unfinishedCascadedSessionsOut: unfinishedCascadedSessionsOut,
+            );
+        if (!cascadedNonTombstoneSucceeded) {
+          unfinishedPairings.add(topic);
+          unfinishedNonTombstoneOut?.add(topic);
         }
         topicsToUnsubscribe.add(topic);
       }
@@ -9166,6 +9299,15 @@ class Web3WalletService extends IWeb3WalletService {
                 if (!hasSweptOnce ||
                     !attemptedPairingTopics.contains(pairing.topic))
                   pairing.topic,
+            if (_isInitialized || storesReady)
+              for (final ProposalData proposal
+                  in _wcClient!.getPendingSessionProposals().values)
+                if (proposal.pairingTopic.isNotEmpty &&
+                    (!hasSweptOnce ||
+                        !attemptedPairingTopics.contains(
+                          proposal.pairingTopic,
+                        )))
+                  proposal.pairingTopic,
           },
         };
 
