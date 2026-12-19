@@ -1406,7 +1406,7 @@ packages:
     source: hosted
     version: "1.5.1"
   reown_sign:
-    dependency: transitive
+    dependency: "direct main"
     description:
       name: reown_sign
       sha256: e148c0742b39e5fd44fd2437c0b76625a2f361269608b77d9c136d42618fe995

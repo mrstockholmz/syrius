@@ -189,6 +189,11 @@ class Web3WalletService extends IWeb3WalletService {
   Set<String> get pendingRelayUnsubscriptionTopics =>
       Set<String>.unmodifiable(_pendingRelayUnsubscriptions.keys);
 
+  /// Topics removed before persisted relay unsubscriptions were loaded.
+  @visibleForTesting
+  Set<String> get removedPendingRelayUnsubscriptionTopics =>
+      Set<String>.unmodifiable(_removedPendingRelayUnsubTopics);
+
   bool get _isResetting => _activeResetDepth > 0;
   bool get _hasActiveOrPendingReset =>
       _isResetting ||
@@ -6022,7 +6027,9 @@ class Web3WalletService extends IWeb3WalletService {
     _provisionalPairingTopics.remove(topic);
     _topicSubscriptionEpoch.remove(topic);
     _topicSubscriptionEpoch[topic] = ++_topicSubscriptionEpochCounter;
-    _removedPendingRelayUnsubTopics.add(topic);
+    if (!_hasLoadedPersistedRelayUnsubscriptions) {
+      _removedPendingRelayUnsubTopics.add(topic);
+    }
     _removePendingRelayUnsubscription(topic);
     _trimTopicSubscriptionEpochs(protectedTopic: topic);
   }
@@ -6211,7 +6218,9 @@ class Web3WalletService extends IWeb3WalletService {
     final bool removed = _pendingRelayUnsubscriptions.remove(topic) != null;
     if (removed) {
       _persistedRelayUnsubscriptionIds.remove(topic);
-      _removedPendingRelayUnsubTopics.add(topic);
+      if (!_hasLoadedPersistedRelayUnsubscriptions) {
+        _removedPendingRelayUnsubTopics.add(topic);
+      }
       if (!_isDisposed) {
         _schedulePersistPendingRelayUnsubscriptions();
       }
@@ -6242,19 +6251,32 @@ class Web3WalletService extends IWeb3WalletService {
     return null;
   }
 
-  ({Set<String> topics, Map<String, String> subscriptionIds})
+  ({
+    bool readSucceeded,
+    Set<String> topics,
+    Map<String, String> subscriptionIds,
+  })
   _readPersistedPendingRelayUnsubscriptions(ReownWalletKit client) {
     final Set<String> topics = <String>{};
     final Map<String, String> subscriptionIds = <String, String>{};
+    bool readSucceeded = true;
     try {
       if (!client.core.storage.has(pendingRelayUnsubscriptionsStorageKey)) {
-        return (topics: topics, subscriptionIds: subscriptionIds);
+        return (
+          readSucceeded: true,
+          topics: topics,
+          subscriptionIds: subscriptionIds,
+        );
       }
       final Map<String, dynamic>? raw = client.core.storage.get(
         pendingRelayUnsubscriptionsStorageKey,
       );
       if (raw == null) {
-        return (topics: topics, subscriptionIds: subscriptionIds);
+        return (
+          readSucceeded: true,
+          topics: topics,
+          subscriptionIds: subscriptionIds,
+        );
       }
       final Object? rawTopics = raw['topics'];
       if (rawTopics is List) {
@@ -6280,13 +6302,18 @@ class Web3WalletService extends IWeb3WalletService {
         }
       }
     } on Object catch (e, s) {
+      readSucceeded = false;
       _logger.warning(
         'Failed reading persisted pending WalletConnect relay unsubscriptions',
         e,
         s,
       );
     }
-    return (topics: topics, subscriptionIds: subscriptionIds);
+    return (
+      readSucceeded: readSucceeded,
+      topics: topics,
+      subscriptionIds: subscriptionIds,
+    );
   }
 
   Future<void> _loadPersistedPendingRelayUnsubscriptions({
@@ -6296,6 +6323,7 @@ class Web3WalletService extends IWeb3WalletService {
     if (client == null || _isDisposed) {
       return;
     }
+    final int capturedSessionEpoch = _walletSessionEpoch;
     try {
       await client.core.storage.init();
     } on Object catch (e, s) {
@@ -6311,10 +6339,18 @@ class Web3WalletService extends IWeb3WalletService {
       return;
     }
 
-    final ({Set<String> topics, Map<String, String> subscriptionIds})
+    final ({
+      bool readSucceeded,
+      Set<String> topics,
+      Map<String, String> subscriptionIds,
+    })
     persisted = _readPersistedPendingRelayUnsubscriptions(client);
+    if (!persisted.readSucceeded) {
+      return;
+    }
     _hasLoadedPersistedRelayUnsubscriptions = true;
     if (persisted.topics.isEmpty) {
+      _removedPendingRelayUnsubTopics.clear();
       return;
     }
 
@@ -6363,6 +6399,12 @@ class Web3WalletService extends IWeb3WalletService {
       _schedulePersistPendingRelayUnsubscriptions();
       await _flushPendingRelayUnsubscriptionsPersist();
     }
+    if (_isDisposed ||
+        !identical(_wcClient, client) ||
+        _walletSessionEpoch != capturedSessionEpoch) {
+      return;
+    }
+    _removedPendingRelayUnsubTopics.clear();
   }
 
   Future<void> _pruneLivePendingRelayUnsubscriptions() async {
@@ -6438,7 +6480,11 @@ class Web3WalletService extends IWeb3WalletService {
     final Map<String, String> subscriptionIds = <String, String>{};
 
     if (!_hasLoadedPersistedRelayUnsubscriptions) {
-      final ({Set<String> topics, Map<String, String> subscriptionIds})
+      final ({
+        bool readSucceeded,
+        Set<String> topics,
+        Map<String, String> subscriptionIds,
+      })
       existing = _readPersistedPendingRelayUnsubscriptions(client);
       for (final String topic in existing.topics) {
         if (_removedPendingRelayUnsubTopics.contains(topic)) {

@@ -10256,6 +10256,189 @@ void main() {
       verify(() => crypto.deleteSymKey('late-p2')).called(2);
     });
 
+    test('clears pre-load removed topics after an empty persisted load',
+        () async {
+      const String topic = 'pre-load-empty-p';
+      final Web3WalletService service = buildService();
+      addTearDown(service.onDispose);
+      service.create();
+
+      onSessionConnect.broadcast(SessionConnect(_buildSession(topic: topic)));
+      await Future<void>.delayed(Duration.zero);
+      expect(service.removedPendingRelayUnsubscriptionTopics, contains(topic));
+
+      await service.init();
+      expect(service.removedPendingRelayUnsubscriptionTopics, isEmpty);
+    });
+
+    test('keeps pre-load removed-topic tracking empty after a successful load',
+        () async {
+      final int now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final List<PairingInfo> livePairings = <PairingInfo>[];
+      const String preLoadTopic = 'pre-load-p';
+      const String topic = 'post-load-p';
+
+      when(
+        () => coreStorage.has(
+          Web3WalletService.pendingRelayUnsubscriptionsStorageKey,
+        ),
+      ).thenReturn(true);
+      when(
+        () => coreStorage.get(
+          Web3WalletService.pendingRelayUnsubscriptionsStorageKey,
+        ),
+      ).thenReturn(<String, dynamic>{
+        'topics': <String>[preLoadTopic],
+      });
+
+      when(
+        pairingStore.getAll,
+      ).thenAnswer((_) => List<PairingInfo>.from(livePairings));
+      when(() => walletKit.pair(uri: any(named: 'uri'))).thenAnswer((_) async {
+        final PairingInfo created = PairingInfo(
+          topic: topic,
+          expiry: now + 3600,
+          relay: Relay(ReownConstants.RELAYER_DEFAULT_PROTOCOL),
+          active: false,
+        );
+        livePairings.add(created);
+        return created;
+      });
+      when(() => pairing.disconnect(topic: topic)).thenAnswer((_) async {
+        livePairings.removeWhere((PairingInfo p) => p.topic == topic);
+      });
+      when(() => pairingStore.delete(topic)).thenAnswer((_) async {
+        livePairings.removeWhere((PairingInfo p) => p.topic == topic);
+      });
+
+      final Web3WalletService service = buildService();
+      addTearDown(service.onDispose);
+      service.create();
+      onSessionConnect.broadcast(
+        SessionConnect(_buildSession(topic: preLoadTopic)),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        service.removedPendingRelayUnsubscriptionTopics,
+        contains(preLoadTopic),
+      );
+
+      await service.init();
+      expect(service.removedPendingRelayUnsubscriptionTopics, isEmpty);
+      expect(service.pendingRelayUnsubscriptionTopics, isEmpty);
+
+      await service.pair(
+        Uri.parse('wc:$topic@2?relay-protocol=irn&symKey=abc'),
+      );
+      expect(service.removedPendingRelayUnsubscriptionTopics, isEmpty);
+
+      // Offline local cleanup records a pending relay unsubscription. A later
+      // confirmed removal must not re-populate the pre-load-only tracking set.
+      when(
+        () => relayClient.unsubscribe(topic: topic),
+      ).thenThrow(StateError('offline'));
+      await service.disconnectAllPairings();
+      expect(service.pendingRelayUnsubscriptionTopics, contains(topic));
+
+      when(
+        () => relayClient.unsubscribe(topic: topic),
+      ).thenAnswer((_) async {});
+      when(() => relayClient.isConnected).thenReturn(true);
+      onRelayConnect.broadcast(EventArgs());
+      await Future<void>.delayed(Duration.zero);
+
+      verify(() => relayClient.unsubscribe(topic: topic)).called(2);
+      expect(service.pendingRelayUnsubscriptionTopics, isEmpty);
+      expect(service.removedPendingRelayUnsubscriptionTopics, isEmpty);
+    });
+
+    test('retains pre-load removed topics when the persisted read fails',
+        () async {
+      const String topic = 'read-failure-p';
+      when(
+        () => coreStorage.has(
+          Web3WalletService.pendingRelayUnsubscriptionsStorageKey,
+        ),
+      ).thenThrow(StateError('storage read failed'));
+
+      final Web3WalletService service = buildService();
+      addTearDown(service.onDispose);
+      service.create();
+      onSessionConnect.broadcast(SessionConnect(_buildSession(topic: topic)));
+      await Future<void>.delayed(Duration.zero);
+      expect(service.removedPendingRelayUnsubscriptionTopics, contains(topic));
+
+      await service.init();
+      expect(service.removedPendingRelayUnsubscriptionTopics, contains(topic));
+    });
+
+    test('does not clear new-session tombstones after an old load rewrite',
+        () async {
+      const String oldTopic = 'old-load-p';
+      const String newTopic = 'new-session-p';
+      final Completer<void> deleteStarted = Completer<void>();
+      final Completer<void> releaseDelete = Completer<void>();
+      when(
+        () => coreStorage.has(
+          Web3WalletService.pendingRelayUnsubscriptionsStorageKey,
+        ),
+      ).thenReturn(true);
+      when(
+        () => coreStorage.get(
+          Web3WalletService.pendingRelayUnsubscriptionsStorageKey,
+        ),
+      ).thenReturn(<String, dynamic>{
+        'topics': <String>[oldTopic],
+      });
+      when(
+        () => coreStorage.delete(
+          Web3WalletService.pendingRelayUnsubscriptionsStorageKey,
+        ),
+      ).thenAnswer((_) async {
+        deleteStarted.complete();
+        await releaseDelete.future;
+      });
+
+      final Web3WalletService service = buildService();
+      addTearDown(() async {
+        if (!releaseDelete.isCompleted) {
+          releaseDelete.complete();
+        }
+        await service.onDispose();
+      });
+      service.create();
+      onSessionConnect.broadcast(
+        SessionConnect(_buildSession(topic: oldTopic)),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        service.removedPendingRelayUnsubscriptionTopics,
+        contains(oldTopic),
+      );
+
+      final Future<void> oldInit = service.init();
+      await deleteStarted.future.timeout(const Duration(seconds: 1));
+      await service.lockWalletSession();
+
+      service.create();
+      final ReownWalletKit newClient = service.getWeb3Wallet();
+      newClient.onSessionConnect.broadcast(
+        SessionConnect(_buildSession(topic: newTopic)),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        service.removedPendingRelayUnsubscriptionTopics,
+        contains(newTopic),
+      );
+
+      releaseDelete.complete();
+      await oldInit;
+      expect(
+        service.removedPendingRelayUnsubscriptionTopics,
+        contains(newTopic),
+      );
+    });
+
     test('persists pending relay unsubscriptions across cold restarts '
         'separately from reset marker, reconciles on reconnect, and protects '
         'live/restored topics', () async {
