@@ -190,13 +190,14 @@ class Web3WalletService extends IWeb3WalletService {
       Set<String>.unmodifiable(_pendingRelayUnsubscriptions.keys);
 
   bool get _isResetting => _activeResetDepth > 0;
-  bool get _hasActiveOrPendingReset =>
-      _isResetting ||
+  bool get _hasPendingResetWork =>
       _hasUnresolvedReset ||
       (_hasUnconfirmedResetMarkerClear &&
           !_hasUnconfirmedTombstoneOnlyMarkerClear) ||
       _pendingDisconnectEverything ||
       _hasBlockingPendingResetMarker;
+  bool get _hasActiveOrPendingReset =>
+      _isResetting || _hasPendingResetWork;
 
   final Set<Future<void>> _inFlightPairCalls = <Future<void>>{};
   final Set<Future<void>> _timedOutInFlightPairCalls = <Future<void>>{};
@@ -6800,12 +6801,15 @@ class Web3WalletService extends IWeb3WalletService {
     }
   }
 
-  Future<void> _disconnectUnsupportedSessions() async {
+  Future<bool> _disconnectUnsupportedSessions({
+    bool allowCurrentReset = false,
+  }) async {
     if (_wcClient == null ||
         _isDisposed ||
-        _hasActiveOrPendingReset ||
-        _resetInFlight != null) {
-      return;
+        (allowCurrentReset
+            ? _hasPendingResetWork
+            : _hasActiveOrPendingReset || _resetInFlight != null)) {
+      return false;
     }
 
     final List<SessionData> unsupportedSessions = <SessionData>[];
@@ -6829,7 +6833,7 @@ class Web3WalletService extends IWeb3WalletService {
     }
 
     if (unsupportedSessions.isEmpty) {
-      return;
+      return true;
     }
 
     final int capturedResetGeneration = _resetGeneration;
@@ -6840,10 +6844,13 @@ class Web3WalletService extends IWeb3WalletService {
     bool isInterruptedByReset() =>
         _isDisposed ||
         _wcClient == null ||
-        _hasActiveOrPendingReset ||
-        _resetInFlight != null ||
+        (allowCurrentReset
+            ? _hasPendingResetWork
+            : _hasActiveOrPendingReset || _resetInFlight != null) ||
         _resetGeneration != capturedResetGeneration;
 
+    bool allSessionsRemoved = true;
+    bool cleanupCompleted = false;
     try {
       final bool trackTransientKeyDeletions =
           _isUsingNonAuthoritativeFallbackSecureStore();
@@ -6863,7 +6870,7 @@ class Web3WalletService extends IWeb3WalletService {
             e,
             s,
           );
-          return;
+          return false;
         }
       }
 
@@ -6915,6 +6922,7 @@ class Web3WalletService extends IWeb3WalletService {
       for (int i = 0; i < sessionsNeedingLocalPurge.length; i++) {
         final SessionData session = sessionsNeedingLocalPurge[i];
         if (isInterruptedByReset()) {
+          allSessionsRemoved = false;
           for (int j = i; j < sessionsNeedingLocalPurge.length; j++) {
             final SessionData remaining = sessionsNeedingLocalPurge[j];
             _pendingSessionCleanups[remaining.topic] = remaining.self.publicKey;
@@ -6937,6 +6945,7 @@ class Web3WalletService extends IWeb3WalletService {
               session.self.publicKey;
           failedTransientKeySessions[session.topic] = session.self.publicKey;
         } else {
+          allSessionsRemoved = false;
           _pendingSessionCleanups[session.topic] = session.self.publicKey;
           if (!purgeResult.tombstoneSucceeded &&
               (trackTransientKeyDeletions ||
@@ -6966,12 +6975,14 @@ class Web3WalletService extends IWeb3WalletService {
             confirmedSessions: confirmedTransientSessions,
           );
         }
+        cleanupCompleted = allSessionsRemoved;
       }
     } finally {
       _unregisterResetWaiter(resetWaiter);
       _inFlightDisconnectCalls.remove(callDone.future);
       callDone.complete();
     }
+    return cleanupCompleted;
   }
 
   @override
@@ -8922,6 +8933,13 @@ class Web3WalletService extends IWeb3WalletService {
       return;
     }
 
+    final ReownWalletKit resetClient = _wcClient!;
+    final int capturedWalletSessionEpoch = _walletSessionEpoch;
+    bool isCurrentWalletSession() =>
+        !_isDisposed &&
+        identical(_wcClient, resetClient) &&
+        _walletSessionEpoch == capturedWalletSessionEpoch;
+
     bool generationBumpedForCall = false;
     if (forceFullReset) {
       _hasUnresolvedReset = true;
@@ -8971,6 +8989,31 @@ class Web3WalletService extends IWeb3WalletService {
         storesReady: storesReady,
         generationAlreadyBumped: generationBumpedForCall,
       );
+
+      // Keep the reset gate closed until unsupported-session cleanup has
+      // finished. A failed scan remains retryable as unresolved reset work.
+      if (_isInitialized &&
+          isCurrentWalletSession() &&
+          !_hasPendingResetWork) {
+        final int cleanupResetGeneration = _resetGeneration;
+        bool cleanupCompleted = false;
+        try {
+          cleanupCompleted = await _disconnectUnsupportedSessions(
+            allowCurrentReset: true,
+          );
+        } on Object catch (e, s) {
+          _logger.warning(
+            'Post-reset unsupported-session cleanup failed; retrying later',
+            e,
+            s,
+          );
+        }
+        if (!cleanupCompleted &&
+            isCurrentWalletSession() &&
+            _resetGeneration == cleanupResetGeneration) {
+          _hasUnresolvedReset = true;
+        }
+      }
     } finally {
       if (_activeResetDepth > 0) {
         _activeResetDepth--;
@@ -8981,7 +9024,9 @@ class Web3WalletService extends IWeb3WalletService {
       resetCompleter.complete();
     }
 
-    if (!_isDisposed && _wcClient != null && !_hasActiveOrPendingReset) {
+    if (isCurrentWalletSession() &&
+        !_hasActiveOrPendingReset &&
+        _resetInFlight == null) {
       if (_needsRelayReconnectAfterRecovery) {
         _needsRelayReconnectAfterRecovery = false;
         unawaited(_startRecoveryRelayReconnect());

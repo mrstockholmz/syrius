@@ -2386,8 +2386,8 @@ void main() {
       expect(persistedPayload?['pendingPairings'], equals(<String>['live-p1']));
     });
 
-    test('drains pending requests on surviving sessions after pair() finishes '
-        'a previously failed partial reset retry', () async {
+    test('cleans unsupported survivors and drains pending requests after '
+        'pair() finishes a previously failed partial reset retry', () async {
       final Map<String, Map<String, dynamic>> persistedStorage =
           <String, Map<String, dynamic>>{
             Web3WalletService.pendingResetStorageKey: <String, dynamic>{
@@ -2424,7 +2424,28 @@ void main() {
         }
       });
 
+      final List<String> lifecycleEvents = <String>[];
       activeSessions['surviving-s2'] = _buildSession(topic: 'surviving-s2');
+      activeSessions['surviving-unsupported'] = _buildSession(
+        topic: 'surviving-unsupported',
+        chainId: 'zenon:42',
+      );
+      final Completer<void> disconnectGate = Completer<void>();
+      addTearDown(() {
+        if (!disconnectGate.isCompleted) {
+          disconnectGate.complete();
+        }
+      });
+      when(
+        () => walletKit.disconnectSession(
+          topic: 'surviving-unsupported',
+          reason: any(named: 'reason'),
+        ),
+      ).thenAnswer((_) async {
+        lifecycleEvents.add('disconnect-unsupported');
+        await disconnectGate.future;
+        activeSessions.remove('surviving-unsupported');
+      });
       pendingRequests['920'] = const SessionRequest(
         id: 920,
         topic: 'surviving-s2',
@@ -2444,7 +2465,10 @@ void main() {
           requestId: 920,
           verifyContext: any(named: 'verifyContext'),
         ),
-      ).thenAnswer((_) async => <String, dynamic>{'address': 'z1...'});
+      ).thenAnswer((_) async {
+        lifecycleEvents.add('drain-request');
+        return <String, dynamic>{'address': 'z1...'};
+      });
       when(() => walletKit.pair(uri: any(named: 'uri'))).thenAnswer(
         (_) async => PairingInfo(
           topic: 'new-p',
@@ -2470,11 +2494,37 @@ void main() {
         ),
       );
 
-      // Once keychain unlocks and pair() retries cleanup, the gate clears
-      // and surviving-s2's pending request drains automatically.
+      verifyNever(
+        () => walletKit.disconnectSession(
+          topic: 'surviving-unsupported',
+          reason: any(named: 'reason'),
+        ),
+      );
+
+      // Once keychain unlocks and pair() retries cleanup, unsupported cleanup
+      // remains inside the reset gate. Relay reconnect must not drain requests,
+      // and pair() must not reach the SDK before cleanup completes.
       failKeyDelete = false;
-      await service.pair(Uri.parse('wc:abc@2?relay-protocol=irn&symKey=def'));
+      final Future<PairingInfo> firstPair = service.pair(
+        Uri.parse('wc:abc@2?relay-protocol=irn&symKey=def'),
+      );
       await Future<void>.delayed(Duration.zero);
+      onRelayConnect.broadcast(EventArgs());
+      await Future<void>.delayed(Duration.zero);
+      verifyNever(() => walletKit.pair(uri: any(named: 'uri')));
+      verifyNever(
+        () => nomService.handleZnnInfo(
+          'surviving-s2',
+          null,
+          requestId: 920,
+          verifyContext: any(named: 'verifyContext'),
+        ),
+      );
+
+      disconnectGate.complete();
+      await firstPair;
+      await Future<void>.delayed(Duration.zero);
+      verify(() => walletKit.pair(uri: any(named: 'uri'))).called(1);
 
       verify(
         () => nomService.handleZnnInfo(
@@ -2484,6 +2534,128 @@ void main() {
           verifyContext: any(named: 'verifyContext'),
         ),
       ).called(1);
+      final ReownSignError unsupportedReason =
+          verify(
+                () => walletKit.disconnectSession(
+                  topic: 'surviving-unsupported',
+                  reason: captureAny(named: 'reason'),
+                ),
+              ).captured.single
+              as ReownSignError;
+      expect(
+        unsupportedReason.code,
+        Errors.getSdkError(Errors.UNSUPPORTED_CHAINS).code,
+      );
+      verifyNever(
+        () => walletKit.disconnectSession(
+          topic: 'surviving-s2',
+          reason: any(named: 'reason'),
+        ),
+      );
+      expect(
+        lifecycleEvents,
+        <String>['disconnect-unsupported', 'drain-request'],
+      );
+      expect(
+        persistedStorage.containsKey(Web3WalletService.pendingResetStorageKey),
+        isFalse,
+      );
+    });
+
+    test('latches failed post-reset unsupported cleanup and retries it on the '
+        'next pair()', () async {
+      final Map<String, Map<String, dynamic>> persistedStorage =
+          <String, Map<String, dynamic>>{
+            Web3WalletService.pendingResetStorageKey: <String, dynamic>{
+              'pending': true,
+              'fullReset': false,
+              'pendingSessions': <Map<String, String>>[
+                <String, String>{'topic': 'old-s1', 'publicKey': 'old-pk'},
+              ],
+            },
+          };
+      when(() => coreStorage.has(any())).thenAnswer(
+        (Invocation i) =>
+            persistedStorage.containsKey(i.positionalArguments[0]),
+      );
+      when(() => coreStorage.get(any())).thenAnswer(
+        (Invocation i) => persistedStorage[i.positionalArguments[0]],
+      );
+      when(() => coreStorage.set(any(), any())).thenAnswer((
+        Invocation i,
+      ) async {
+        persistedStorage[i.positionalArguments[0]
+            as String] = Map<String, dynamic>.from(
+          i.positionalArguments[1] as Map<String, dynamic>,
+        );
+      });
+      when(() => coreStorage.delete(any())).thenAnswer((Invocation i) async {
+        persistedStorage.remove(i.positionalArguments[0] as String);
+      });
+
+      bool failKeyDelete = true;
+      when(() => crypto.deleteKeyPair('old-pk')).thenAnswer((_) async {
+        if (failKeyDelete) {
+          throw StateError('keychain locked');
+        }
+      });
+      activeSessions['retry-unsupported'] = _buildSession(
+        topic: 'retry-unsupported',
+        chainId: 'zenon:42',
+        selfPublicKey: 'retry-pk',
+      );
+      activeSessions['retry-supported'] = _buildSession(
+        topic: 'retry-supported',
+      );
+      when(
+        () => walletKit.disconnectSession(
+          topic: 'retry-unsupported',
+          reason: any(named: 'reason'),
+        ),
+      ).thenThrow(StateError('relay offline'));
+      bool failSessionDelete = true;
+      when(() => sessionStore.delete('retry-unsupported')).thenAnswer(
+        (_) async {
+          if (failSessionDelete) {
+            failSessionDelete = false;
+            throw StateError('session store unavailable');
+          }
+          activeSessions.remove('retry-unsupported');
+        },
+      );
+      when(() => walletKit.pair(uri: any(named: 'uri'))).thenAnswer(
+        (_) async => PairingInfo(
+          topic: 'new-p',
+          expiry: DateTime.now().millisecondsSinceEpoch ~/ 1000 + 3600,
+          relay: Relay(ReownConstants.RELAYER_DEFAULT_PROTOCOL),
+          active: false,
+        ),
+      );
+
+      final Web3WalletService service = buildService();
+      addTearDown(service.onDispose);
+      service.create();
+      await service.init();
+      failKeyDelete = false;
+
+      await expectLater(
+        service.pair(Uri.parse('wc:retry1@2?relay-protocol=irn&symKey=a')),
+        throwsStateError,
+      );
+      verifyNever(() => walletKit.pair(uri: any(named: 'uri')));
+      expect(activeSessions.containsKey('retry-unsupported'), isTrue);
+
+      await service.pair(Uri.parse('wc:retry2@2?relay-protocol=irn&symKey=b'));
+      expect(activeSessions.containsKey('retry-unsupported'), isFalse);
+      expect(activeSessions.containsKey('retry-supported'), isTrue);
+      verify(() => sessionStore.delete('retry-unsupported')).called(2);
+      verify(() => walletKit.pair(uri: any(named: 'uri'))).called(1);
+      verifyNever(
+        () => walletKit.disconnectSession(
+          topic: 'retry-supported',
+          reason: any(named: 'reason'),
+        ),
+      );
     });
 
     test('keeps pairing topic pending until keychain.persist() succeeds after '
